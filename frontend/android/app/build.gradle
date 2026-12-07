@@ -1,0 +1,140 @@
+apply plugin: 'com.android.application'
+
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+android {
+    namespace = "ng.budgets.app"
+    compileSdk = rootProject.ext.compileSdkVersion
+    buildToolsVersion = "36.0.0"
+    defaultConfig {
+        applicationId "ng.budgets.app"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 24
+        versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+        // Internal R8/ProGuard test build. It is debug-signed on purpose and
+        // must never be published. It is not a production release.
+        qaRelease {
+            initWith release
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
+
+// Production guard: a release must talk to the real HTTPS web origin. This
+// prevents an accidental `assembleRelease` from shipping the localhost dev
+// shell. Release signing is still a separate, explicitly approved step.
+def capacitorConfigFile = file("src/main/assets/capacitor.config.json")
+
+tasks.register("verifyReleaseServerUrl") {
+    doLast {
+        if (!capacitorConfigFile.exists()) {
+            throw new GradleException("capacitor.config.json is missing. Run `npx cap sync android` before a release build.")
+        }
+        def config = new groovy.json.JsonSlurper().parse(capacitorConfigFile)
+        def url = config?.server?.url
+        def cleartext = config?.server?.cleartext
+        if (url instanceof String && !url.isEmpty()) {
+            if (!url.startsWith("https://")) {
+                throw new GradleException("Release builds require CAP_SERVER_URL to be an HTTPS origin. Current value: ${url}")
+            }
+            if (cleartext == true) {
+                throw new GradleException("Release builds must not enable cleartext traffic.")
+            }
+        } else {
+            // Bundled release: the build must carry an HTTPS API origin marker
+            // written by scripts/write-offline.mjs during the web build.
+            def apiOriginFile = file("src/main/assets/public/api-origin.txt")
+            def apiOrigin = apiOriginFile.exists() ? apiOriginFile.text.trim() : ''
+            if (!apiOrigin.startsWith("https://") || apiOrigin.contains("localhost")) {
+                throw new GradleException("Bundled release requires VITE_API_BASE_URL to be a non-localhost HTTPS API origin. Current marker: '${apiOrigin}'")
+            }
+        }
+    }
+}
+
+tasks.register("verifyReleaseKeystore") {
+    doLast {
+        if (!keystorePropertiesFile.exists()) {
+            throw new GradleException("Release signing is not configured. Create frontend/android/keystore.properties with the owner's release keystore.")
+        }
+        ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].each { key ->
+            if (!keystoreProperties[key]) {
+                throw new GradleException("keystore.properties is missing required key: ${key}")
+            }
+        }
+        if (!file(keystoreProperties['storeFile']).exists()) {
+            throw new GradleException("Release keystore file does not exist: ${keystoreProperties['storeFile']}")
+        }
+    }
+}
+
+tasks.whenTaskAdded { task ->
+    if (task.name == "preReleaseBuild") {
+        task.dependsOn("verifyReleaseServerUrl", "verifyReleaseKeystore")
+    }
+    if (task.name == "preQaReleaseBuild") {
+        task.dependsOn("verifyReleaseServerUrl")
+    }
+}
